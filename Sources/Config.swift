@@ -140,6 +140,10 @@ enum Config {
   static let aerospaceSocket = "/tmp/bobko.aerospace-\(NSUserName()).sock"
   /// pushed state (aerospace patches/bar-state.patch)
   static let aerospaceBarSocket = "/tmp/bobko.aerospace-\(NSUserName())-bar.sock"
+  /// vsnd-wm companion daemon for yabai (same JSON stream & command protocol)
+  static let vsndwmSocket = "/tmp/vsnd-wm-\(NSUserName()).sock"
+  static let vsndwmBarSocket = "/tmp/vsnd-wm-\(NSUserName())-bar.sock"
+  static let vsndwmStartedNotification = "com.vsndrg.vsnd-wm.started"
 
   /// The geo island (Net.swift): where the public IP is, looked up
   /// on every network change from the first of these that answers (HTTPS,

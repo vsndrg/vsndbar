@@ -5,6 +5,7 @@
 // - commands: the server's own socket, the protocol the `aerospace` CLI speaks.
 
 import AppKit
+import notify
 
 struct AeroWorkspace: Decodable, Equatable {
   let name: String
@@ -22,12 +23,27 @@ struct AeroState: Decodable, Equatable {
 
 final class AeroSpace {
   var onState: ((AeroState) -> Void)?
+  private static var commandSocketLock = os_unfair_lock()
+  private static var _activeCommandSocket = Config.aerospaceSocket
+  static var activeCommandSocket: String {
+    get {
+      os_unfair_lock_lock(&commandSocketLock)
+      defer { os_unfair_lock_unlock(&commandSocketLock) }
+      return _activeCommandSocket
+    }
+    set {
+      os_unfair_lock_lock(&commandSocketLock)
+      _activeCommandSocket = newValue
+      os_unfair_lock_unlock(&commandSocketLock)
+    }
+  }
   private var fd: Int32 = -1
   private var source: DispatchSourceRead?
   private var buffer = Data()
   private var chunk = [UInt8](repeating: 0, count: 65536)
   private var retry: DispatchWorkItem?
   private var launches: NSKeyValueObservation?
+  private var vsndwmToken: Int32 = 0
 
   func start() {
     // AeroSpace (re)started: its socket shows up a moment after launch.
@@ -39,27 +55,46 @@ final class AeroSpace {
       else { return }
       DispatchQueue.main.async { self?.connect(attempt: 0) }
     }
+    // vsnd-wm (yabai companion) (re)started
+    notify_register_dispatch(Config.vsndwmStartedNotification, &vsndwmToken, .main) { [weak self] _ in
+      self?.disconnect()
+      self?.connect(attempt: 0)
+    }
     connect(attempt: 0)
   }
 
-  /// Retries for ~10s (AeroSpace starting up); after that only its next launch
+  private func disconnect() {
+    source?.cancel()
+    source = nil
+    fd = -1
+    buffer.removeAll()
+  }
+
+  /// Retries for ~10s (WM starting up); after that only its next launch
   /// reconnects.
   private func connect(attempt: Int) {
     guard fd < 0 else { return }
     retry?.cancel()
     retry = nil
-    let s = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard s >= 0 else { return }
-    if unixConnect(s, Config.aerospaceBarSocket) {
-      fd = s
-      let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: .main)
-      src.setEventHandler { [weak self] in self?.readAvailable() }
-      src.setCancelHandler { close(s) }
-      src.resume()
-      source = src
-      return
+    let candidates: [(bar: String, cmd: String)] = [
+      (Config.vsndwmBarSocket, Config.vsndwmSocket),
+      (Config.aerospaceBarSocket, Config.aerospaceSocket),
+    ]
+    for c in candidates {
+      let s = socket(AF_UNIX, SOCK_STREAM, 0)
+      guard s >= 0 else { continue }
+      if unixConnect(s, c.bar) {
+        Self.activeCommandSocket = c.cmd
+        fd = s
+        let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: .main)
+        src.setEventHandler { [weak self] in self?.readAvailable() }
+        src.setCancelHandler { close(s) }
+        src.resume()
+        source = src
+        return
+      }
+      close(s)
     }
-    close(s)
     guard attempt < 40 else { return }
     let w = DispatchWorkItem { [weak self] in self?.connect(attempt: attempt + 1) }
     retry = w
@@ -70,11 +105,9 @@ final class AeroSpace {
     let n = read(fd, &chunk, chunk.count)
     if n <= 0 {
       if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
-      // AeroSpace quit: wait for its next launch
-      source?.cancel()
-      source = nil
-      fd = -1
-      buffer.removeAll()
+      // Backend quit: try reconnecting (another backend may be taking over)
+      disconnect()
+      connect(attempt: 0)
       return
     }
     buffer.append(contentsOf: chunk[0..<n])
@@ -87,16 +120,16 @@ final class AeroSpace {
     if let state = try? JSONDecoder().decode(AeroState.self, from: line) { onState?(state) }
   }
 
-  /// Runs an AeroSpace command (like `aerospace workspace 3`) without waiting
-  /// for its answer.
+  /// Runs a WM command (like `workspace 3`) without waiting for its answer.
   static func run(_ args: [String]) {
+    let targetSocket = activeCommandSocket
     DispatchQueue.global(qos: .userInteractive).async {
       let s = socket(AF_UNIX, SOCK_STREAM, 0)
       guard s >= 0 else { return }
       defer { close(s) }
       var one: Int32 = 1
       setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-      guard unixConnect(s, Config.aerospaceSocket) else { return }
+      guard unixConnect(s, targetSocket) else { return }
       let request: [String: Any] = ["args": args, "stdin": "", "windowId": NSNull(), "workspace": NSNull()]
       guard let data = try? JSONSerialization.data(withJSONObject: request) else { return }
       _ = data.withUnsafeBytes { write(s, $0.baseAddress, $0.count) }
