@@ -128,6 +128,8 @@ final class Daemon {
 
   var minuteTimer: Timer?
   var prefsWatcher: DispatchSourceFileSystemObject?
+  var prefsCheck: DispatchWorkItem?
+  var globalPrefsStamp: (UInt64, Int, Int) = (0, 0, 0)
   var wallpaperWatcher: DispatchSourceFileSystemObject?
   var backdropLater: DispatchWorkItem?
   var wallpaperNow = wallpaperChoice()
@@ -192,6 +194,7 @@ final class Daemon {
     }
     net.onQuality = { [weak self] in self?.bar.linkChanged() }
     bar.linkInfo = { [weak self] in self?.net.linkMenu() ?? MenuInfo(header: "") }
+    bar.link.onOpenChange = { [weak self] open in self?.net.setLinkMenuOpen(open) }
     net.start()
     DistributedNotificationCenter.default().addObserver(
       forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main
@@ -370,17 +373,35 @@ final class Daemon {
   // MARK: Icon theme
 
   // cfprefsd replaces .GlobalPreferences.plist (a directory write) within a
-  // second or two of the change.
+  // second or two of the change. Fast-reject unrelated plist writes via stat()
+  // on .GlobalPreferences.plist before hitting CFPreferences XPC.
+  private func globalPreferencesStamp() -> (UInt64, Int, Int) {
+    let path = NSHomeDirectory() + "/Library/Preferences/.GlobalPreferences.plist"
+    var st = stat()
+    guard stat(path, &st) == 0 else { return (0, 0, 0) }
+    return (st.st_ino, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec)
+  }
+
   func watchIconTheme() {
+    globalPrefsStamp = globalPreferencesStamp()
     let fd = open(NSHomeDirectory() + "/Library/Preferences", O_EVTONLY)
     guard fd >= 0 else { return }
     let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write], queue: .main)
     src.setEventHandler { [weak self] in
       guard let self else { return }
-      let t = iconTheme()
-      guard t != iconThemeNow else { return }
-      iconThemeNow = t
-      bar.iconsChanged()
+      let stamp = self.globalPreferencesStamp()
+      guard stamp != self.globalPrefsStamp else { return }
+      self.globalPrefsStamp = stamp
+      self.prefsCheck?.cancel()
+      let w = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        let t = iconTheme()
+        guard t != self.iconThemeNow else { return }
+        self.iconThemeNow = t
+        self.bar.iconsChanged()
+      }
+      self.prefsCheck = w
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
     }
     src.setCancelHandler { close(fd) }
     src.resume()

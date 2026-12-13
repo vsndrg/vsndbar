@@ -86,6 +86,17 @@ final class Net: NSObject, CWEventDelegate {
   }()
   private let location = CLLocationManager()
   private let wifi = CWWiFiClient.shared()
+  /// Shared between main thread and CoreWLAN delegate queue to skip no-op RSSI wakeups.
+  private var qualityLock = os_unfair_lock()
+  private var linkMenuOpen = false
+  private var trackedWifiLevel: Double?
+  private var trackedWifiActive = false
+
+  func setLinkMenuOpen(_ open: Bool) {
+    os_unfair_lock_lock(&qualityLock)
+    linkMenuOpen = open
+    os_unfair_lock_unlock(&qualityLock)
+  }
 
   func start() {
     if location.authorizationStatus == .notDetermined { location.requestWhenInUseAuthorization() }
@@ -177,36 +188,46 @@ final class Net: NSObject, CWEventDelegate {
     path?.availableInterfaces.first { [.wifi, .wiredEthernet, .cellular].contains($0.type) }
   }
 
+  /// Computes the SF Symbol variableValue (0.2 / 0.5 / 1.0) from RSSI with hysteresis.
+  private static func wifiLevel(rssi: Int, previous: Double?) -> Double {
+    let levels = [0.2, 0.5, 1.0]
+    let up = Config.wifiArcs.filter { rssi >= $0 }.count
+    let down = Config.wifiArcs.filter { rssi >= $0 - Config.wifiHysteresis }.count
+    let now = previous.flatMap { levels.firstIndex(of: $0) } ?? up
+    return levels[max(up, min(down, now))]
+  }
+
   /// The icon like the system's: Wi‑Fi arcs by the signal; an iPhone's
   /// hotspot (Wi‑Fi or USB: an expensive path) its own; when offline, Wi‑Fi
   /// off, on but not joined (no arcs lit) or joined without internet.
-  private func updateLink() {
+  private func updateLink(rssiOverride: Int? = nil) {
     var s = LinkState()
-    let w = wifi.interface()
     if let i = physical, path?.status == .satisfied {
       if path?.isExpensive == true || i.type == .cellular {
         s.symbol = Config.linkHotspot
       } else if i.type == .wifi {
         s.symbol = Config.linkWifi
-        // the dot always, an arc more past each threshold, gone only
-        // Config.wifiHysteresis below it (a signal hovering at a threshold
-        // doesn't flicker); SF Symbols lights a layer of three past 0, ⅓, ⅔
-        let rssi = w?.rssiValue() ?? 0, levels = [0.2, 0.5, 1]
-        let up = Config.wifiArcs.filter { rssi >= $0 }.count
-        let down = Config.wifiArcs.filter { rssi >= $0 - Config.wifiHysteresis }.count
-        let now = link.symbol == Config.linkWifi ? levels.firstIndex(of: link.level ?? 0) ?? up : up
-        s.level = levels[max(up, min(down, now))]
+        let rssi = rssiOverride ?? wifi.interface()?.rssiValue() ?? 0
+        let prev = link.symbol == Config.linkWifi ? link.level : nil
+        s.level = Self.wifiLevel(rssi: rssi, previous: prev)
       } else {
         s.symbol = Config.linkEthernet
       }
-    } else if w?.powerOn() != true {
-      s.symbol = Config.linkWifiOff
-    } else if w?.wlanChannel() != nil {
-      s.symbol = Config.linkNoInternet
     } else {
-      s.symbol = Config.linkWifi
-      s.level = 0
+      let w = wifi.interface()
+      if w?.powerOn() != true {
+        s.symbol = Config.linkWifiOff
+      } else if w?.wlanChannel() != nil {
+        s.symbol = Config.linkNoInternet
+      } else {
+        s.symbol = Config.linkWifi
+        s.level = 0
+      }
     }
+    os_unfair_lock_lock(&qualityLock)
+    trackedWifiActive = (s.symbol == Config.linkWifi && path?.status == .satisfied)
+    trackedWifiLevel = s.level
+    os_unfair_lock_unlock(&qualityLock)
     guard s != link else { return }
     link = s
     onLink?(s)
@@ -279,7 +300,21 @@ final class Net: NSObject, CWEventDelegate {
   func linkDidChangeForWiFiInterface(withName interfaceName: String) { wifiChanged() }
   func ssidDidChangeForWiFiInterface(withName interfaceName: String) { wifiChanged() }
   func linkQualityDidChangeForWiFiInterface(withName interfaceName: String, rssi: Int, transmitRate: Double) {
-    wifiChanged()
+    os_unfair_lock_lock(&qualityLock)
+    let menuOpen = linkMenuOpen
+    let active = trackedWifiActive
+    let prev = trackedWifiLevel
+    os_unfair_lock_unlock(&qualityLock)
+
+    // Skip waking the main thread and querying airportd when the arc bucket didn't change
+    // and the Link menu is closed.
+    let nextLevel = active ? Self.wifiLevel(rssi: rssi, previous: prev) : prev
+    guard menuOpen || (active && nextLevel != prev) else { return }
+
+    DispatchQueue.main.async { [weak self] in
+      self?.updateLink(rssiOverride: rssi)
+      if menuOpen { self?.onQuality?() }
+    }
   }
 
   private func wifiChanged() {

@@ -41,6 +41,7 @@ final class AeroSpace {
   private var source: DispatchSourceRead?
   private var buffer = Data()
   private var chunk = [UInt8](repeating: 0, count: 65536)
+  private let decoder = JSONDecoder()
   private var retry: DispatchWorkItem?
   private var launches: NSKeyValueObservation?
   private var vsndwmToken: Int32 = 0
@@ -50,10 +51,10 @@ final class AeroSpace {
     // didLaunchApplicationNotification skips LSUIElement apps (AeroSpace is
     // one); runningApplications' KVO covers every app.
     launches = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] _, change in
-      guard change.kind == .insertion,
+      guard let self, self.fd < 0, change.kind == .insertion,
             change.newValue?.contains(where: { $0.bundleIdentifier == Config.aerospaceApp }) == true
       else { return }
-      DispatchQueue.main.async { self?.connect(attempt: 0) }
+      DispatchQueue.main.async { self.connect(attempt: 0) }
     }
     // vsnd-wm (yabai companion) (re)started
     notify_register_dispatch(Config.vsndwmStartedNotification, &vsndwmToken, .main) { [weak self] _ in
@@ -84,6 +85,8 @@ final class AeroSpace {
       let s = socket(AF_UNIX, SOCK_STREAM, 0)
       guard s >= 0 else { continue }
       if unixConnect(s, c.bar) {
+        let flags = fcntl(s, F_GETFL)
+        if flags >= 0 { _ = fcntl(s, F_SETFL, flags | O_NONBLOCK) }
         Self.activeCommandSocket = c.cmd
         fd = s
         let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: .main)
@@ -117,7 +120,7 @@ final class AeroSpace {
     let start = lines.lastIndex(of: 0x0A).map { lines.index(after: $0) } ?? lines.startIndex
     let line = Data(buffer[start..<end])
     buffer.removeSubrange(buffer.startIndex...end)
-    if let state = try? JSONDecoder().decode(AeroState.self, from: line) { onState?(state) }
+    if let state = try? decoder.decode(AeroState.self, from: line) { onState?(state) }
   }
 
   /// Runs a WM command (like `workspace 3`) without waiting for its answer.
@@ -129,10 +132,24 @@ final class AeroSpace {
       defer { close(s) }
       var one: Int32 = 1
       setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+      var tv = timeval(tv_sec: 2, tv_usec: 0)
+      setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+      setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
       guard unixConnect(s, targetSocket) else { return }
       let request: [String: Any] = ["args": args, "stdin": "", "windowId": NSNull(), "workspace": NSNull()]
       guard let data = try? JSONSerialization.data(withJSONObject: request) else { return }
-      _ = data.withUnsafeBytes { write(s, $0.baseAddress, $0.count) }
+      let sent = data.withUnsafeBytes { buf -> Bool in
+        guard let base = buf.baseAddress else { return false }
+        var off = 0
+        while off < buf.count {
+          let n = Darwin.write(s, base + off, buf.count - off)
+          if n < 0 && errno == EINTR { continue }
+          if n <= 0 { return false }
+          off += n
+        }
+        return true
+      }
+      guard sent else { return }
       // the answer comes once the command has run
       var answer = [UInt8](repeating: 0, count: 4096)
       _ = read(s, &answer, answer.count)

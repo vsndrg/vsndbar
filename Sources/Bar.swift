@@ -959,6 +959,7 @@ final class NetMenu: NSObject, NSMenuDelegate {
   /// what the rows copy: rebuilt only when it changes (not under the mouse)
   var copies: [String] = []
   var isOpen = false
+  var onOpenChange: ((Bool) -> Void)?
 
   override init() {
     super.init()
@@ -1020,9 +1021,13 @@ final class NetMenu: NSObject, NSMenuDelegate {
     menu.popUp(positioning: nil, at: NSPoint(x: x, y: anchor.minY - gap - 5), in: nil)
   }
 
-  func menuWillOpen(_ menu: NSMenu) { isOpen = true }
+  func menuWillOpen(_ menu: NSMenu) {
+    isOpen = true
+    onOpenChange?(true)
+  }
   func menuDidClose(_ menu: NSMenu) {
     isOpen = false
+    onOpenChange?(false)
     for i in menu.items { (i.view as? MenuRow)?.hovered = false }
   }
 }
