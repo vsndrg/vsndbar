@@ -33,6 +33,8 @@ Main goal (user): smooth and cheap on energy. Look and behaviour don't change wi
   for it. Only an app LaunchServices launched gets main thread priority 46 (exec'd by launchd: 31) — the bar
   renders every animation frame on the main thread. Needs `-target arm64-apple-macos26.0` (else -10825).
   Signed with the local `aerospace-local-codesign` cert.
+  No `@State` (since the macOS 27 SDK a macro; its plugin ships only with Xcode, CLT must be enough):
+  a stored `State(initialValue:)` + computed property.
 - cmd-shift-b → `vsndbar toggle` → Darwin notification `com.vsndrg.vsndbar.toggle`: swaps the bar and the
   system menu bar. Shown via private SkyLight `SLSSetMenuBarVisibilityOverrideOnDisplay` (dlsym), auto-hide
   stays on. NOT via `_HIHideMenuBar`: that change makes WindowServer pull every window parked in a corner

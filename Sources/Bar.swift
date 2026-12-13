@@ -62,6 +62,11 @@ final class BarModel: ObservableObject {
 extension View {
   /// The light or dark appearance for an island (BarModel.light): its glass
   /// and the label colors inside.
+  /// Constant per island, so the branch never changes its identity.
+  @ViewBuilder func clip(_ on: Bool, _ shape: some Shape) -> some View {
+    if on { clipShape(shape) } else { self }
+  }
+
   func tone(_ light: Bool) -> some View { environment(\.colorScheme, light ? .light : .dark) }
 
   /// An island's content on a display without focus (Config.dimmed). Only the
@@ -193,7 +198,10 @@ struct SpacesIsland: View {
   @ObservedObject var m: BarModel
   @ObservedObject var lens: Lens
   @Namespace var ns
-  @State var rowW: CGFloat = 0
+  // State itself, not @State: since the macOS 27 SDK @State is a macro whose
+  // plugin ships only with Xcode, and Command Line Tools must be enough
+  private let _rowW = State(initialValue: CGFloat(0))
+  var rowW: CGFloat { get { _rowW.wrappedValue } nonmutating set { _rowW.wrappedValue = newValue } }
 
   var lensTarget: Int? { m.display.spaces.first { $0.shown }?.n }
 
@@ -282,13 +290,16 @@ struct StatusIslands: View, Equatable {
   let light: Set<String>
   let dim: Bool
 
-  func chip<C: View>(_ key: String, @ViewBuilder _ c: () -> C) -> some View {
+  /// clip: content leaving a shrinking island fades inside it, not over the next one
+  func chip<C: View>(_ key: String, clip: Bool = false, @ViewBuilder _ c: () -> C) -> some View {
     let s = look.scale
+    let shape = RoundedRectangle(cornerRadius: look.style.radius * s, style: .continuous)
     return c()
       .dim(dim)
       .padding(.horizontal, 10 * s)
       .frame(height: look.style.island * s)
-      .glassEffect(Config.islandGlass, in: RoundedRectangle(cornerRadius: look.style.radius * s, style: .continuous))
+      .clip(clip, shape)
+      .glassEffect(Config.islandGlass, in: shape)
       .hit(key)
       .tone(light.contains(key))
   }
@@ -298,16 +309,19 @@ struct StatusIslands: View, Equatable {
     HStack(spacing: st.gap) {
       let g = status.geo
       if g.phase != .offline {
-        chip("geo") {
-          if g.phase == .ok {
-            HStack(spacing: 5 * s) {
+        chip("geo", clip: true) {
+          // one stack the parts come and go in (like the bolt): the island
+          // springs to the new width; an if/else around the chip's content
+          // snapped the glass to it
+          HStack(spacing: 5 * s) {
+            if g.phase == .ok {
               Text(g.flag).font(look.font(true))
               Text(g.place).font(look.font(true)).foregroundStyle(.primary)
+            } else {
+              Image(systemName: g.phase == .failed ? Config.geoFailed : Config.geoLoading)
+                .font(.system(size: Config.netIcon * s, weight: .semibold)).foregroundStyle(.primary)
+                .frame(minWidth: 18 * s)
             }
-          } else {
-            Image(systemName: g.phase == .failed ? Config.geoFailed : Config.geoLoading)
-              .font(.system(size: Config.netIcon * s, weight: .semibold)).foregroundStyle(.primary)
-              .frame(minWidth: 18 * s)
           }
         }
       }

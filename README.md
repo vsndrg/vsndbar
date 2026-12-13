@@ -36,3 +36,13 @@ Command Line Tools are enough. The menu bar must hide automatically (the bar liv
 
 Settings (glass, gap, corner radius, animations) are in [`Sources/Config.swift`](Sources/Config.swift); logs in
 `~/.local/state/vsndbar/`.
+
+Standalone public-IP location lookup (the same logic as the geo island; through a VPN, its exit location):
+
+```sh
+./tools/geo.sh         # flag, city, country, IP and provider
+./tools/geo.sh --json  # ip, city, country (two-letter code), provider
+```
+
+Needs Bash, curl and jq. Tries api.ip.sb → ipwho.is → geojs.io with a 5-second request timeout,
+then retries the full chain after 3 and 10 seconds if needed. Runs once; exits with status 1 if all attempts fail.
