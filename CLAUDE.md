@@ -9,7 +9,8 @@ Main goal (user): smooth and cheap on energy. Look and behaviour don't change wi
   + LaunchAgent `com.vsndrg.vsndbar` + `~/.local/bin/vsndbar` (CLI: `toggle`, `sleep`, `layout`, `screens`).
   State in `~/.local/state/vsndbar/` (theme, sidecar-*, sleep.log, daemon.log).
 - `~/.config/aerospace` — `aerospace.toml`, `patches/{back-and-forth,bar-state,menu-bar,monitors,queries,switch-flicker,window-hiding}.patch`,
-  `patches/build.sh [--install|--restore]` (source in `~/.cache/aerospace-src`, builds offline)
+  `patches/build.sh [--install|--restore]` (source in `~/.cache/aerospace-src`, builds offline). Disabled (`start-at-login = false`) on this machine in favor of `yabai` + `vsnd-wm`.
+- `~/Home/projects/yabai` (`vsndrg/yabai`) + `~/Home/projects/vsnd-wm` (`vsndrg/vsnd-wm`) — active WM stack on macOS 27.2.1 (`com.asmvik.yabai` + `com.vsndrg.vsnd-wm`). `yabai` posts `com.vsndrg.yabai.state`; `vsnd-wm` pushes the exact `AeroState` JSON protocol on `/tmp/vsnd-wm-$USER-bar.sock` and accepts clicks on `/tmp/vsnd-wm-$USER.sock`.
 - `~/.config/vsnd-setup` (github vsndrg/vsnd-setup) — the installer for others: `install.sh [install|update|uninstall]`
   (curl | bash one-liner), README. Pins aerospace + vsndbar commits as submodule gitlinks (no checkout): after
   pushing either repo run `./bump.sh` + push there. Pins AeroSpace 0.20.3-Beta (release zip, sha256) — bumping
@@ -25,10 +26,7 @@ Main goal (user): smooth and cheap on energy. Look and behaviour don't change wi
   hands the whole `BarState` to `Bar.swift` (`GlassBar.apply`), which diffs per window. Nothing polls: AeroSpace
   pushes (socket), battery = IOKit power source notifications, layout = TIS notification, displays =
   didChangeScreenParameters (+0.5s settle, menu bar height retries), clock = one timer on each minute boundary.
-- AeroSpace → bar: `bar-state.patch` serves `/tmp/bobko.aerospace-$USER-bar.sock`: current state on connect, then
-  one JSON line per model change (published from `refreshModel()` and the end of refresh sessions, deduped,
-  only the newest kept for a slow reader). The daemon reconnects when AeroSpace shows up in runningApplications (KVO; didLaunch skips LSUIElement apps).
-  Bar clicks → `workspace N` over AeroSpace's own command socket (no CLI process).
+- WM → bar (`AeroSpace.swift`): connects first to `/tmp/vsnd-wm-$USER-bar.sock` (reconnecting immediately on Darwin `com.vsndrg.vsnd-wm.started`), falling back to AeroSpace's `/tmp/bobko.aerospace-$USER-bar.sock` (`bar-state.patch`, reconnecting via runningApplications KVO). Current state on connect, then one JSON line per change (deduped, latest-only). Bar clicks → `workspace N` over the active backend's command socket (`/tmp/vsnd-wm-$USER.sock` or AeroSpace's socket, no CLI process).
 - Launch: the agent runs `VsndBar launch`, which opens the app as `daemon` through LaunchServices and waits
   for it. Only an app LaunchServices launched gets main thread priority 46 (exec'd by launchd: 31) — the bar
   renders every animation frame on the main thread. Needs `-target arm64-apple-macos26.0` (else -10825).
