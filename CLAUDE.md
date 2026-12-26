@@ -51,6 +51,22 @@ Bar:
 - Mouse in daemon windows (policy .prohibited, never key): tracking areas activeAlways, acceptsFirstMouse;
   hit testing via frames the SwiftUI layout reports (HitKey), not SwiftUI gestures. Fully transparent
   pixels pass clicks through → the strip has a 0.002-alpha background (right click anywhere opens the menu).
+- macOS 27 `MenuBarAgent` click interception: `MenuBarAgent` keeps a full-width transparent layer-25
+  (`kCGStatusWindowLevel`) window over the auto-hidden menu bar strip, so WindowServer never delivers
+  clicks or `mouseMoved` to our `backstopMenu` (-20) panels. Keeping the bar at -20 preserves native
+  Mission Control, fullscreen, and revealed menu bar z-order; clicks are intercepted and swallowed via
+  an active `CGEventTap` (`.cgSessionEventTap`, `.headInsertEventTap`, `.defaultTap`; needs Accessibility
+  for `VsndBar.app`, survives rebuilds via `aerospace-local-codesign`, falls back to `NSEvent` global
+  monitor and auto-upgrades on `com.apple.accessibility.api`). Left/right clicks across the full
+  unobstructed menu bar strip `[minY, minY + menuBar]` (including gaps between islands and strip clicks
+  while our own `NSMenu`/`GlassMenu` is open, which dismiss the menu) are swallowed so `MenuBarAgent`
+  never triggers `stripTap`. No global `mouseMoved` (0 wakeups while moving the mouse; `TrackingHost`
+  stays for macOS 26). `isBarUnobstructed` (`System.swift`) checks `!showsFullscreenSpace`,
+  `SLSGetRevealedMenuBarBounds`, and `CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow)` — ignoring
+  `layer >= kCGCursorWindowLevel` (WindowServer composites a `Cursor` window after ~0.5s of stillness),
+  our own PID's windows (`NSMenu`/`GlassMenu` Liquid Glass shadow extends up past `y = 0`), and
+  `MenuBarAgent`'s full-width layer-25 strip (so `Window Server / Menubar` at layer 24, Mission Control,
+  overlapping app/floating windows, and menus still obstruct the bar).
 - Glass looks "active" only in a key window, and the panels must never be key. `ActivePanel` overrides the
   private `_hasActiveAppearance` → YES (user approved). becomesKeyOnlyIfNeeded forces the dull look.
 - Glass whose frame animates (the lens) must be `.interactive()`, else it re-animates from its old place.
@@ -221,3 +237,12 @@ process 1.2 J + Lua + its processes). Idle: 20 wakeups/min (old: ~143).
   of timeouts — per monitor; place + confirm the top window before revealing lower accordion windows; hide
   old windows top-down only after the ones below are gone; ~1s timeout as liveness fallback only.
 - summon-workspace from an EMPTY ws on another monitor once landed on main (AeroSpace native-focus race).
+- macOS 27 `MenuBarAgent` native bug (left as-is, no workaround without hacks): briefly touching `y = 0..3 pt`
+  (< dwell) marks `pointer entered hot region` for ALL Mission Control spaces; moving down onto the bar
+  (`y ≈ 13 pt`) exits `hot region` for the active space (~5 pt threshold) and cancels dwell, but inactive
+  spaces keep `hot region = inside` until `y ≈ 48 pt`. Switching to another space (by clicking a workspace
+  on the bar or via `cmd-N`) while the pointer is still on the bar immediately shows the system menu bar
+  without animation. Verified dead ends: `CGEvent.postToPid(MenuBarAgent)` (ignored — reads WindowServer
+  cursor), `CGWarpMouseCursorPosition` (no `pointerMoved`), zero-delay double `CGEvent(mouseMoved)`
+  (coalesced by WindowServer), `SLSSetMenuBarVisibilityOverrideOnDisplay` (triggers display reconfig),
+  no `MenuBarAgent` defaults keys. Only hacks would be a 15–20 ms real cursor jump or runtime injection.
