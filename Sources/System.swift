@@ -191,6 +191,55 @@ func showsFullscreenSpace(_ id: CGDirectDisplayID) -> Bool {
   return (current?["type"] as? Int) == 4
 }
 
+private typealias RevealedMenuBarBounds = @convention(c) (Int32, UnsafeMutablePointer<CGRect>) -> Int32
+private let revealedMenuBarBounds: RevealedMenuBarBounds? = {
+  guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW),
+        let f = dlsym(h, "SLSGetRevealedMenuBarBounds") else { return nil }
+  return unsafeBitCast(f, to: RevealedMenuBarBounds.self)
+}()
+
+/// AppKit global screen coordinates (bottom-left of primary screen) →
+/// CoreGraphics global coordinates (top-left of primary screen).
+func cgPoint(fromAppKit p: NSPoint) -> CGPoint {
+  CGPoint(x: p.x, y: CGDisplayBounds(CGMainDisplayID()).height - p.y)
+}
+
+/// Whether the bar window on `did` is unobstructed at `cgPt` (CoreGraphics
+/// coordinates). Returns false in native fullscreen, when the system menu bar
+/// is revealed, during Mission Control, or when any app/floating/menu window
+/// covers that point. On macOS 27, MenuBarAgent keeps a full-width transparent
+/// layer-25 strip over the auto-hidden menu bar: that single strip is allowed
+/// through as long as no other window (such as Window Server's revealed
+/// Menubar at layer 24) sits above the bar there.
+func isBarUnobstructed(on did: CGDirectDisplayID, above barWindow: CGWindowID, at cgPt: CGPoint) -> Bool {
+  guard barWindow != kCGNullWindowID, !showsFullscreenSpace(did) else { return false }
+  if let f = revealedMenuBarBounds {
+    var r = CGRect.zero
+    if f(CGSMainConnectionID(), &r) == 0, !r.isEmpty, r.contains(cgPt) { return false }
+  }
+  guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .optionOnScreenAboveWindow], barWindow)
+    as? [[String: Any]] else { return false }
+  let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
+  let disp = CGDisplayBounds(did)
+  for w in list {
+    guard let d = w[kCGWindowBounds as String] as? NSDictionary,
+          let r = CGRect(dictionaryRepresentation: d),
+          r.contains(cgPt) else { continue }
+    let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+    let layer = w[kCGWindowLayer as String] as? Int ?? 0
+    if owner == "MenuBarAgent",
+       layer == statusLevel,
+       abs(r.minX - disp.minX) < 1,
+       abs(r.minY - disp.minY) < 1,
+       abs(r.width - disp.width) < 1,
+       r.height <= 50 {
+      continue
+    }
+    return false
+  }
+  return true
+}
+
 // MARK: - Keyboard layout
 
 func layoutCode() -> String {

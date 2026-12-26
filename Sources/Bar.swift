@@ -1034,6 +1034,11 @@ final class NetMenu: NSObject, NSMenuDelegate {
 
 // MARK: - Bar
 
+enum BarTarget: Equatable {
+  case workspace(Int)
+  case battery, geo, link, input, clock
+}
+
 final class GlassBar {
   var state = BarState()
   var models: [CGDirectDisplayID: BarModel] = [:]
@@ -1047,6 +1052,16 @@ final class GlassBar {
   /// the link menu's details, read when it opens (Net.linkMenu)
   var linkInfo: (() -> MenuInfo)?
   var warmed = false
+  /// Global click fallback for macOS 27+: MenuBarAgent keeps a transparent
+  /// layer-25 strip over the auto-hidden menu bar, so clicks never reach our
+  /// backstopMenu panels directly. AppKit's global monitor only fires for
+  /// events delivered to other processes (never our own panels), so on macOS 26
+  /// TrackingHost handles clicks without duplication.
+  private var globalClickMonitor: Any?
+  private var globalPressed: (did: CGDirectDisplayID, target: BarTarget)?
+  private var anyMenuOpen: Bool { battery.isOpen || geo.isOpen || link.isOpen || menu.isOpen }
+
+  deinit { stopGlobalClickMonitor() }
   var onMenuSelect: ((String) -> Void)? {
     get { menu.onSelect }
     set { menu.onSelect = newValue }
@@ -1064,6 +1079,7 @@ final class GlassBar {
 
   /// Screens changed: re-place the windows (the state names displays by id).
   func screensChanged() {
+    globalPressed = nil
     menu.hide()
     battery.menu.cancelTracking()
     geo.menu.cancelTracking()
@@ -1149,6 +1165,7 @@ final class GlassBar {
     if battery.isOpen, let b = new.status.battery { battery.update(b) }
     if geo.isOpen { geo.update(new.status.geo.menu) }
     if link.isOpen && new.status.link != old.status.link { linkChanged() }
+    syncGlobalClickMonitor()
   }
 
   /// The same cells (numbers, apps, device glyphs), whichever is shown: the
@@ -1191,6 +1208,16 @@ final class GlassBar {
     if n != m.hover { withAnimation(Config.hover) { m.hover = n } }
   }
 
+  func hitTarget(_ m: BarModel, at p: CGPoint) -> BarTarget? {
+    if let n = workspace(m, at: p) { return .workspace(n) }
+    if m.hits["battery"]?.contains(p) == true { return .battery }
+    if m.hits["geo"]?.contains(p) == true { return .geo }
+    if m.hits["link"]?.contains(p) == true { return .link }
+    if m.hits["input"]?.contains(p) == true { return .input }
+    if m.hits["clock"]?.contains(p) == true { return .clock }
+    return nil
+  }
+
   func click(_ did: CGDirectDisplayID, _ p: CGPoint, right: Bool) {
     guard let m = models[did] else { return }
     if right {
@@ -1198,26 +1225,104 @@ final class GlassBar {
       return
     }
     menu.hide()
-    if let n = workspace(m, at: p) {
+    if let target = hitTarget(m, at: p) { perform(target, on: did) }
+  }
+
+  func perform(_ target: BarTarget, on did: CGDirectDisplayID) {
+    guard let m = models[did] else { return }
+    menu.hide()
+    switch target {
+    case .workspace(let n):
       if !(m.display.focused && m.display.spaces.first(where: { $0.n == n })?.shown == true) {
         AeroSpace.run(["workspace", "\(n)"])
       }
-    } else if let r = m.hits["battery"], r.contains(p), let b = m.status.battery,
-              let f = panels[did]?.frame, let sc = screen(did) {
-      let anchor = NSRect(x: f.minX + r.minX, y: f.maxY - r.maxY, width: r.width, height: r.height)
-      battery.show(b, under: anchor, gap: m.style.gap, screen: sc.frame)
-    } else if let r = m.hits["geo"], r.contains(p), let f = panels[did]?.frame, let sc = screen(did) {
-      let anchor = NSRect(x: f.minX + r.minX, y: f.maxY - r.maxY, width: r.width, height: r.height)
-      geo.show(m.status.geo.menu, under: anchor, gap: m.style.gap, screen: sc.frame)
-    } else if let r = m.hits["link"], r.contains(p), let i = linkInfo?(), let f = panels[did]?.frame,
-              let sc = screen(did) {
-      let anchor = NSRect(x: f.minX + r.minX, y: f.maxY - r.maxY, width: r.width, height: r.height)
-      link.show(i, under: anchor, gap: m.style.gap, screen: sc.frame)
-    } else if m.hits["input"]?.contains(p) == true {
+    case .battery:
+      if let r = m.hits["battery"], let b = m.status.battery, let f = panels[did]?.frame, let sc = screen(did) {
+        let anchor = NSRect(x: f.minX + r.minX, y: f.maxY - r.maxY, width: r.width, height: r.height)
+        battery.show(b, under: anchor, gap: m.style.gap, screen: sc.frame)
+      }
+    case .geo:
+      if let r = m.hits["geo"], let f = panels[did]?.frame, let sc = screen(did) {
+        let anchor = NSRect(x: f.minX + r.minX, y: f.maxY - r.maxY, width: r.width, height: r.height)
+        geo.show(m.status.geo.menu, under: anchor, gap: m.style.gap, screen: sc.frame)
+      }
+    case .link:
+      if let r = m.hits["link"], let i = linkInfo?(), let f = panels[did]?.frame, let sc = screen(did) {
+        let anchor = NSRect(x: f.minX + r.minX, y: f.maxY - r.maxY, width: r.width, height: r.height)
+        link.show(i, under: anchor, gap: m.style.gap, screen: sc.frame)
+      }
+    case .input:
       nextLayout()
-    } else if m.hits["clock"]?.contains(p) == true {
+    case .clock:
       NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Calendar.app"),
                                          configuration: NSWorkspace.OpenConfiguration())
+    }
+  }
+
+  private func syncGlobalClickMonitor() {
+    if !state.hidden && panels.values.contains(where: { $0.isVisible }) {
+      guard globalClickMonitor == nil else { return }
+      var mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp]
+      if Config.themeMenu { mask.insert(.rightMouseDown) }
+      globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] e in
+        self?.handleGlobalClick(e)
+      }
+    } else {
+      stopGlobalClickMonitor()
+    }
+  }
+
+  private func stopGlobalClickMonitor() {
+    if let m = globalClickMonitor { NSEvent.removeMonitor(m) }
+    globalClickMonitor = nil
+    globalPressed = nil
+  }
+
+  private func globalHit(at loc: NSPoint) -> (did: CGDirectDisplayID, panel: NSPanel, local: CGPoint, target: BarTarget?)? {
+    for (did, p) in panels where p.isVisible && p.frame.contains(loc) {
+      let local = CGPoint(x: loc.x - p.frame.minX, y: p.frame.maxY - loc.y)
+      return (did, p, local, models[did].flatMap { hitTarget($0, at: local) })
+    }
+    return nil
+  }
+
+  private func handleGlobalClick(_ e: NSEvent) {
+    switch e.type {
+    case .leftMouseDown:
+      globalPressed = nil
+      guard !state.hidden, !anyMenuOpen else { return }
+      let loc = NSEvent.mouseLocation
+      guard let hit = globalHit(at: loc), let target = hit.target,
+            let wid = CGWindowID(exactly: hit.panel.windowNumber),
+            isBarUnobstructed(on: hit.did, above: wid, at: cgPoint(fromAppKit: loc)) else { return }
+      globalPressed = (hit.did, target)
+    case .leftMouseUp:
+      guard let down = globalPressed else { return }
+      globalPressed = nil
+      guard !state.hidden, !anyMenuOpen else { return }
+      let loc = NSEvent.mouseLocation
+      guard let hit = globalHit(at: loc), hit.did == down.did, hit.target == down.target,
+            let wid = CGWindowID(exactly: hit.panel.windowNumber),
+            isBarUnobstructed(on: hit.did, above: wid, at: cgPoint(fromAppKit: loc)) else { return }
+      switch down.target {
+      case .battery, .geo, .link:
+        // Run NSMenu's modal tracking loop outside the global event monitor callback.
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.state.hidden, !self.anyMenuOpen else { return }
+          self.perform(down.target, on: hit.did)
+        }
+      case .workspace, .input, .clock:
+        perform(down.target, on: hit.did)
+      }
+    case .rightMouseDown:
+      guard Config.themeMenu, !state.hidden, !anyMenuOpen else { return }
+      let loc = NSEvent.mouseLocation
+      guard let hit = globalHit(at: loc),
+            let wid = CGWindowID(exactly: hit.panel.windowNumber),
+            isBarUnobstructed(on: hit.did, above: wid, at: cgPoint(fromAppKit: loc)) else { return }
+      click(hit.did, hit.local, right: true)
+    default:
+      break
     }
   }
 
