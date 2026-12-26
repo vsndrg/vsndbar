@@ -44,6 +44,7 @@ struct SpaceItem: Equatable, Identifiable {
 struct DisplayState: Equatable {
   let did: CGDirectDisplayID
   let strip: CGFloat   // min(bar, the display's menu bar height)
+  let menuBar: CGFloat // full system menu bar height on this display (>= strip)
   let focused: Bool    // the focused display: a clear lens, else a subdued one
   let spaces: [SpaceItem]
 }
@@ -275,7 +276,8 @@ final class Daemon {
         return SpaceItem(n: n, apps: apps[n] ?? [], shown: here && shown[d.mon] == n,
                          device: here ? nil : deviceSymbol(kinds[mon] ?? "display"))
       }
-      return DisplayState(did: d.did, strip: d.strip, focused: focusedMon == d.mon, spaces: spaces)
+      return DisplayState(did: d.did, strip: d.strip, menuBar: max(d.strip, CGFloat(d.menuBar)),
+                          focused: focusedMon == d.mon, spaces: spaces)
     }
   }
 

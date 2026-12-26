@@ -1052,16 +1052,23 @@ final class GlassBar {
   /// the link menu's details, read when it opens (Net.linkMenu)
   var linkInfo: (() -> MenuInfo)?
   var warmed = false
-  /// Global click fallback for macOS 27+: MenuBarAgent keeps a transparent
+  /// Global click handler for macOS 27+: MenuBarAgent keeps a transparent
   /// layer-25 strip over the auto-hidden menu bar, so clicks never reach our
-  /// backstopMenu panels directly. AppKit's global monitor only fires for
-  /// events delivered to other processes (never our own panels), so on macOS 26
-  /// TrackingHost handles clicks without duplication.
+  /// backstopMenu panels directly. Prefers an active CGEventTap (swallows bar
+  /// clicks so MenuBarAgent never sees them and doesn't reveal the system menu
+  /// bar); falls back to NSEvent's global monitor if Accessibility isn't granted.
+  private var clickTap: CFMachPort?
+  private var clickTapSource: CFRunLoopSource?
   private var globalClickMonitor: Any?
-  private var globalPressed: (did: CGDirectDisplayID, target: BarTarget)?
+  private var accessibilityObserver: NSObjectProtocol?
+  private var globalPressed: (did: CGDirectDisplayID, target: BarTarget?)?
+  private var globalRightPressed = false
   private var anyMenuOpen: Bool { battery.isOpen || geo.isOpen || link.isOpen || menu.isOpen }
 
-  deinit { stopGlobalClickMonitor() }
+  deinit {
+    stopGlobalClickMonitor()
+    if let o = accessibilityObserver { DistributedNotificationCenter.default().removeObserver(o) }
+  }
   var onMenuSelect: ((String) -> Void)? {
     get { menu.onSelect }
     set { menu.onSelect = newValue }
@@ -1080,11 +1087,16 @@ final class GlassBar {
   /// Screens changed: re-place the windows (the state names displays by id).
   func screensChanged() {
     globalPressed = nil
+    globalRightPressed = false
+    dismissMenus()
+    apply(state, force: true)
+  }
+
+  private func dismissMenus() {
     menu.hide()
     battery.menu.cancelTracking()
     geo.menu.cancelTracking()
     link.menu.cancelTracking()
-    apply(state, force: true)
   }
 
   func apply(_ new: BarState, force: Bool = false) {
@@ -1261,7 +1273,9 @@ final class GlassBar {
 
   private func syncGlobalClickMonitor() {
     if !state.hidden && panels.values.contains(where: { $0.isVisible }) {
-      guard globalClickMonitor == nil else { return }
+      guard clickTap == nil && globalClickMonitor == nil else { return }
+      if startClickTap() { return }
+      watchAccessibility()
       var mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp]
       if Config.themeMenu { mask.insert(.rightMouseDown) }
       globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] e in
@@ -1272,54 +1286,194 @@ final class GlassBar {
     }
   }
 
-  private func stopGlobalClickMonitor() {
-    if let m = globalClickMonitor { NSEvent.removeMonitor(m) }
-    globalClickMonitor = nil
-    globalPressed = nil
+  private func upgradeToClickTap() {
+    guard clickTap == nil, !state.hidden, panels.values.contains(where: { $0.isVisible }) else { return }
+    if startClickTap() { stopNSEventMonitor() }
   }
 
-  private func globalHit(at loc: NSPoint) -> (did: CGDirectDisplayID, panel: NSPanel, local: CGPoint, target: BarTarget?)? {
-    for (did, p) in panels where p.isVisible && p.frame.contains(loc) {
-      let local = CGPoint(x: loc.x - p.frame.minX, y: p.frame.maxY - loc.y)
-      return (did, p, local, models[did].flatMap { hitTarget($0, at: local) })
+  private func startClickTap() -> Bool {
+    let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue)
+      | (1 << CGEventType.leftMouseUp.rawValue)
+      | (1 << CGEventType.rightMouseDown.rawValue)
+      | (1 << CGEventType.rightMouseUp.rawValue)
+    let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+    guard let tap = CGEvent.tapCreate(
+      tap: .cgSessionEventTap,
+      place: .headInsertEventTap,
+      options: .defaultTap,
+      eventsOfInterest: mask,
+      callback: { _, type, event, userInfo in
+        guard let userInfo else { return Unmanaged.passUnretained(event) }
+        let bar = Unmanaged<GlassBar>.fromOpaque(userInfo).takeUnretainedValue()
+        return bar.handleTapEvent(type: type, event: event)
+      },
+      userInfo: selfPtr
+    ) else {
+      fputs("vsndbar: CGEventTap unavailable (grant Accessibility to VsndBar.app to swallow clicks)\n", stderr)
+      fflush(stderr)
+      return false
+    }
+    let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+    CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+    CGEvent.tapEnable(tap: tap, enable: true)
+    clickTap = tap
+    clickTapSource = src
+    fputs("vsndbar: active CGEventTap enabled\n", stderr)
+    fflush(stderr)
+    return true
+  }
+
+  private func watchAccessibility() {
+    guard accessibilityObserver == nil else { return }
+    accessibilityObserver = DistributedNotificationCenter.default().addObserver(
+      forName: NSNotification.Name("com.apple.accessibility.api"), object: nil, queue: .main
+    ) { [weak self] _ in
+      // TCC updates slightly after the notification fires
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self?.upgradeToClickTap() }
+    }
+  }
+
+  private func stopNSEventMonitor() {
+    if let m = globalClickMonitor { NSEvent.removeMonitor(m) }
+    globalClickMonitor = nil
+  }
+
+  private func stopGlobalClickMonitor() {
+    if let tap = clickTap {
+      CGEvent.tapEnable(tap: tap, enable: false)
+      CFMachPortInvalidate(tap)
+    }
+    if let src = clickTapSource {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+    }
+    clickTap = nil
+    clickTapSource = nil
+    stopNSEventMonitor()
+    globalPressed = nil
+    globalRightPressed = false
+  }
+
+  /// Checks whether a global CoreGraphics point lies within the menu bar strip
+  /// of any visible bar panel (using closed bounds so y == 0 and the full
+  /// system menu bar height are covered).
+  private func globalHit(atCG cgPt: CGPoint)
+    -> (did: CGDirectDisplayID, panel: NSPanel, menuBar: CGFloat, local: CGPoint, target: BarTarget?)?
+  {
+    for (did, p) in panels where p.isVisible {
+      guard let m = models[did] else { continue }
+      let disp = CGDisplayBounds(did)
+      let menuBarH = max(m.display.menuBar, p.frame.height)
+      guard cgPt.x >= disp.minX, cgPt.x <= disp.maxX,
+            cgPt.y >= disp.minY, cgPt.y <= disp.minY + menuBarH else { continue }
+      let local = CGPoint(x: cgPt.x - disp.minX, y: cgPt.y - disp.minY)
+      return (did, p, menuBarH, local, hitTarget(m, at: local))
     }
     return nil
   }
 
+  private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+      if let tap = clickTap { CGEvent.tapEnable(tap: tap, enable: true) }
+      globalPressed = nil
+      globalRightPressed = false
+      return Unmanaged.passUnretained(event)
+    }
+    switch type {
+    case .leftMouseDown:
+      globalPressed = nil
+      guard !state.hidden else { return Unmanaged.passUnretained(event) }
+      let cgPt = event.location
+      // Swallow clicks across the entire unobstructed menu bar strip (including
+      // edges, gaps between islands, and clicks on the strip while our own
+      // popup menu is open) so nothing falls through to MenuBarAgent.
+      guard let hit = globalHit(atCG: cgPt),
+            let wid = CGWindowID(exactly: hit.panel.windowNumber),
+            isBarUnobstructed(on: hit.did, above: wid, menuBarHeight: hit.menuBar, at: cgPt) else {
+        return Unmanaged.passUnretained(event)
+      }
+      if anyMenuOpen {
+        dismissMenus()
+        globalPressed = (hit.did, nil) // swallow matching mouseUp without reopening
+        return nil
+      }
+      globalPressed = (hit.did, hit.target)
+      return nil
+    case .leftMouseUp:
+      guard let down = globalPressed else { return Unmanaged.passUnretained(event) }
+      globalPressed = nil
+      // We swallowed the matching mouseDown, so always swallow this mouseUp too.
+      guard let target = down.target, !state.hidden, !anyMenuOpen else { return nil }
+      let cgPt = event.location
+      guard let hit = globalHit(atCG: cgPt), hit.did == down.did, hit.target == target,
+            let wid = CGWindowID(exactly: hit.panel.windowNumber),
+            isBarUnobstructed(on: hit.did, above: wid, menuBarHeight: hit.menuBar, at: cgPt) else { return nil }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !self.state.hidden, !self.anyMenuOpen else { return }
+        self.perform(target, on: hit.did)
+      }
+      return nil
+    case .rightMouseDown:
+      globalRightPressed = false
+      guard !state.hidden else { return Unmanaged.passUnretained(event) }
+      let cgPt = event.location
+      guard let hit = globalHit(atCG: cgPt),
+            let wid = CGWindowID(exactly: hit.panel.windowNumber),
+            isBarUnobstructed(on: hit.did, above: wid, menuBarHeight: hit.menuBar, at: cgPt) else {
+        return Unmanaged.passUnretained(event)
+      }
+      globalRightPressed = true
+      if anyMenuOpen {
+        dismissMenus()
+        return nil
+      }
+      if Config.themeMenu {
+        DispatchQueue.main.async { [weak self] in
+          guard let self, !self.state.hidden, !self.anyMenuOpen else { return }
+          self.click(hit.did, hit.local, right: true)
+        }
+      }
+      return nil
+    case .rightMouseUp:
+      guard globalRightPressed else { return Unmanaged.passUnretained(event) }
+      globalRightPressed = false
+      return nil
+    default:
+      return Unmanaged.passUnretained(event)
+    }
+  }
+
   private func handleGlobalClick(_ e: NSEvent) {
+    let cgPt = cgPoint(fromAppKit: NSEvent.mouseLocation)
     switch e.type {
     case .leftMouseDown:
       globalPressed = nil
       guard !state.hidden, !anyMenuOpen else { return }
-      let loc = NSEvent.mouseLocation
-      guard let hit = globalHit(at: loc), let target = hit.target,
+      guard let hit = globalHit(atCG: cgPt), let target = hit.target,
             let wid = CGWindowID(exactly: hit.panel.windowNumber),
-            isBarUnobstructed(on: hit.did, above: wid, at: cgPoint(fromAppKit: loc)) else { return }
+            isBarUnobstructed(on: hit.did, above: wid, menuBarHeight: hit.menuBar, at: cgPt) else { return }
       globalPressed = (hit.did, target)
     case .leftMouseUp:
       guard let down = globalPressed else { return }
       globalPressed = nil
-      guard !state.hidden, !anyMenuOpen else { return }
-      let loc = NSEvent.mouseLocation
-      guard let hit = globalHit(at: loc), hit.did == down.did, hit.target == down.target,
+      guard let target = down.target, !state.hidden, !anyMenuOpen else { return }
+      guard let hit = globalHit(atCG: cgPt), hit.did == down.did, hit.target == target,
             let wid = CGWindowID(exactly: hit.panel.windowNumber),
-            isBarUnobstructed(on: hit.did, above: wid, at: cgPoint(fromAppKit: loc)) else { return }
-      switch down.target {
+            isBarUnobstructed(on: hit.did, above: wid, menuBarHeight: hit.menuBar, at: cgPt) else { return }
+      switch target {
       case .battery, .geo, .link:
         // Run NSMenu's modal tracking loop outside the global event monitor callback.
         DispatchQueue.main.async { [weak self] in
           guard let self, !self.state.hidden, !self.anyMenuOpen else { return }
-          self.perform(down.target, on: hit.did)
+          self.perform(target, on: hit.did)
         }
       case .workspace, .input, .clock:
-        perform(down.target, on: hit.did)
+        perform(target, on: hit.did)
       }
     case .rightMouseDown:
       guard Config.themeMenu, !state.hidden, !anyMenuOpen else { return }
-      let loc = NSEvent.mouseLocation
-      guard let hit = globalHit(at: loc),
+      guard let hit = globalHit(atCG: cgPt),
             let wid = CGWindowID(exactly: hit.panel.windowNumber),
-            isBarUnobstructed(on: hit.did, above: wid, at: cgPoint(fromAppKit: loc)) else { return }
+            isBarUnobstructed(on: hit.did, above: wid, menuBarHeight: hit.menuBar, at: cgPt) else { return }
       click(hit.did, hit.local, right: true)
     default:
       break

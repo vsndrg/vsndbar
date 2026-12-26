@@ -207,11 +207,11 @@ func cgPoint(fromAppKit p: NSPoint) -> CGPoint {
 /// Whether the bar window on `did` is unobstructed at `cgPt` (CoreGraphics
 /// coordinates). Returns false in native fullscreen, when the system menu bar
 /// is revealed, during Mission Control, or when any app/floating/menu window
-/// covers that point. On macOS 27, MenuBarAgent keeps a full-width transparent
-/// layer-25 strip over the auto-hidden menu bar: that single strip is allowed
-/// through as long as no other window (such as Window Server's revealed
-/// Menubar at layer 24) sits above the bar there.
-func isBarUnobstructed(on did: CGDirectDisplayID, above barWindow: CGWindowID, at cgPt: CGPoint) -> Bool {
+/// covers that point. Ignores the system cursor window (kCGCursorWindowLevel,
+/// which WindowServer composites after ~0.5s of pointer stillness) and macOS
+/// 27's full-width transparent MenuBarAgent layer-25 strip.
+func isBarUnobstructed(on did: CGDirectDisplayID, above barWindow: CGWindowID,
+                       menuBarHeight: CGFloat, at cgPt: CGPoint) -> Bool {
   guard barWindow != kCGNullWindowID, !showsFullscreenSpace(did) else { return false }
   if let f = revealedMenuBarBounds {
     var r = CGRect.zero
@@ -220,19 +220,25 @@ func isBarUnobstructed(on did: CGDirectDisplayID, above barWindow: CGWindowID, a
   guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .optionOnScreenAboveWindow], barWindow)
     as? [[String: Any]] else { return false }
   let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
+  let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
+  let myPID = getpid()
   let disp = CGDisplayBounds(did)
   for w in list {
+    let layer = w[kCGWindowLayer as String] as? Int ?? 0
+    if layer >= cursorLevel { continue }
+    // Our own popups (NSMenu / GlassMenu) sit below the bar, but their shadow
+    // / materialize margin extends upward across the strip.
+    if (w[kCGWindowOwnerPID as String] as? Int32) == myPID { continue }
     guard let d = w[kCGWindowBounds as String] as? NSDictionary,
           let r = CGRect(dictionaryRepresentation: d),
           r.contains(cgPt) else { continue }
     let owner = w[kCGWindowOwnerName as String] as? String ?? ""
-    let layer = w[kCGWindowLayer as String] as? Int ?? 0
     if owner == "MenuBarAgent",
        layer == statusLevel,
        abs(r.minX - disp.minX) < 1,
        abs(r.minY - disp.minY) < 1,
        abs(r.width - disp.width) < 1,
-       r.height <= 50 {
+       r.height <= menuBarHeight + 2 {
       continue
     }
     return false
